@@ -3,11 +3,12 @@ import json
 import os
 from datetime import datetime
 
+import numpy as np
 from kafka import KafkaConsumer, KafkaProducer
 from kafka.errors import KafkaError
 
 from config import KAFKA_CONFIG, TOPIC_CONFIG
-from utils import calculate_moving_average, calculate_volatility, calculate_vwap
+from utils import calculate_moving_average, calculate_volatility
 
 
 class StockConsumer:
@@ -33,14 +34,12 @@ class StockConsumer:
             value_serializer=lambda x: json.dumps(x).encode('utf-8')
         )
         self.stock_data = {}
-        self.volume_threshold = 1000  # Example threshold
-        self.sector = "Technology"  # Placeholder - replace with actual sector logic
-        self.summary_interval = 60  # Seconds
+        self.classification_interval = 20  # Seconds
 
     async def consume(self):
         """
         Consumes messages from the input topic, performs calculations,
-        detects anomalies, and sends notifications and summaries.
+        and sends market classifications to the summary topic.
         """
         print("Consumer started. Listening for messages...")
         try:
@@ -49,33 +48,17 @@ class StockConsumer:
                 symbol = stock['symbol']
                 price = stock['price']
                 timestamp = stock['timestamp']
-                volume = stock.get('volume', 100)  # Assume a default volume if not provided
 
                 print(f"Received: {stock}")
 
                 if symbol not in self.stock_data:
                     self.stock_data[symbol] = {
                         'prices': [],
-                        'volumes': [],
-                        'timestamps': [],
-                        'sector': self.sector
+                        'timestamps': []
                     }
 
                 self.stock_data[symbol]['prices'].append(price)
-                self.stock_data[symbol]['volumes'].append(volume)
                 self.stock_data[symbol]['timestamps'].append(timestamp)
-
-                # Calculations
-                moving_average = calculate_moving_average(self.stock_data[symbol]['prices'], window=5)
-                volatility = calculate_volatility(self.stock_data[symbol]['prices'], window=10)
-                vwap = calculate_vwap(self.stock_data[symbol]['prices'], self.stock_data[symbol]['volumes'])
-
-                print(f"Calculations - Symbol: {symbol}, Moving Average: {moving_average}, Volatility: {volatility}, VWAP: {vwap}")
-
-                # Anomaly Detection
-                if volume > self.volume_threshold * 5:  # Example anomaly condition
-                    alert_message = f"Volume burst detected for {symbol} at {timestamp}: Volume = {volume}"
-                    self.send_alert(alert_message)
 
         except KafkaError as e:
             print(f"Kafka error: {e}")
@@ -85,67 +68,66 @@ class StockConsumer:
             self.consumer.close()
             self.producer.close()
 
-    async def send_alert(self, message):
+    async def emit_market_classifications(self):
         """
-        Sends an alert message to the alerts topic.
-        """
-        try:
-            self.producer.send(TOPIC_CONFIG['alerts_topic'], value=message)
-            self.producer.flush()
-            print(f"Sent alert: {message}")
-        except KafkaError as e:
-            print(f"Failed to send alert: {e}")
-
-    async def emit_sector_summaries(self):
-        """
-        Emits sector summaries to the summary topic every minute.
+        Emits market classifications to the summary topic every 20 seconds.
         """
         while True:
-            await asyncio.sleep(self.summary_interval)
-            summaries = self.calculate_sector_summaries()
-            for sector, summary in summaries.items():
+            await asyncio.sleep(self.classification_interval)
+            classifications = self.classify_markets()
+            for symbol, classification in classifications.items():
                 try:
-                    self.producer.send(TOPIC_CONFIG['summary_topic'], value=summary)
+                    self.producer.send(TOPIC_CONFIG['summary_topic'], value=classification)
                     self.producer.flush()
-                    print(f"Sent summary for {sector}: {summary}")
+                    print(f"Sent classification for {symbol}: {classification}")
                 except KafkaError as e:
-                    print(f"Failed to send summary for {sector}: {e}")
+                    print(f"Failed to send classification for {symbol}: {e}")
 
-    def calculate_sector_summaries(self):
+    def classify_markets(self):
         """
-        Calculates sector summaries based on the current stock data.
+        Classifies the market for each symbol based on moving average, volatility,
+        derivative of volatility, and rolling returns.
         """
-        sector_data = {}
+        classifications = {}
         for symbol, data in self.stock_data.items():
-            sector = data['sector']
-            if sector not in sector_data:
-                sector_data[sector] = {
-                    'total_volume': 0,
-                    'average_price': 0,
-                    'num_stocks': 0
-                }
-            sector_data[sector]['total_volume'] += sum(data['volumes'])
-            sector_data[sector]['average_price'] += sum(data['prices'])/len(data['prices'])
-            sector_data[sector]['num_stocks'] += 1
+            prices = data['prices']
+            if len(prices) < 20:  # Need at least 20 data points for calculations
+                classifications[symbol] = {'symbol': symbol, 'classification': 'Illiquid / Low activity', 'timestamp': datetime.now().isoformat()}
+                continue
 
-        summaries = {}
-        for sector, data in sector_data.items():
-            if data['num_stocks'] > 0:
-                summaries[sector] = {
-                    'sector': sector,
-                    'average_volume': data['total_volume'] / data['num_stocks'],
-                    'average_price': data['average_price'] / data['num_stocks'],
-                    'timestamp': datetime.now().isoformat()
-                }
-        return summaries
+            # Calculate indicators
+            moving_average = calculate_moving_average(prices, window=10)
+            volatility = calculate_volatility(prices, window=10)
+            rolling_returns = np.diff(prices)
 
+            # Derivative of volatility (using a simple difference)
+            if len(prices) > 21:
+                volatility_prev = calculate_volatility(prices[:-1], window=10)
+                derivative_volatility = volatility - volatility_prev
+            else:
+                derivative_volatility = 0
+
+            # Classify market
+            if moving_average is not None and prices[-1] > moving_average and np.mean(rolling_returns[-5:]) > 0:
+                classification = 'Trending Up'
+            elif moving_average is not None and prices[-1] < moving_average and np.mean(rolling_returns[-5:]) < 0:
+                classification = 'Trending Down'
+            elif abs(derivative_volatility) > 0.1:
+                classification = 'Volatile'
+            elif volatility < 0.01:
+                classification = 'Sideways'
+            else:
+                classification = 'Mean Reverting'
+
+            classifications[symbol] = {'symbol': symbol, 'classification': classification, 'timestamp': datetime.now().isoformat()}
+        return classifications
 
 async def main():
     consumer = StockConsumer()
     consumer_task = asyncio.create_task(consumer.consume())
-    summary_task = asyncio.create_task(consumer.emit_sector_summaries())
+    classification_task = asyncio.create_task(consumer.emit_market_classifications())
 
-    await asyncio.gather(consumer_task, summary_task)
+    await asyncio.gather(consumer_task, classification_task)
 
 
 if __name__ == "__main__":
